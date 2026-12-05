@@ -169,7 +169,12 @@ class Cuisine:
 
 @dataclass
 class Recipe:
-    """Full details of a HelloFresh recipe."""
+    """Full details of a HelloFresh recipe.
+
+    ``description`` is safe Markdown generated from ``description_html`` (or the
+    escaped plain-text description), like ``RecipeStep.instructions_markdown``;
+    ``description_html`` is HelloFresh's HTML as sent.
+    """
 
     id: str
     uuid: str

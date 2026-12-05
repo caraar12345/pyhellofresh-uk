@@ -994,7 +994,10 @@ def _parse_recipe(data: dict) -> Recipe:
         name=data.get("name", ""),
         slug=data.get("slug", ""),
         headline=data.get("headline") or "",
-        description=data.get("descriptionMarkdown") or data.get("description") or "",
+        # Like step instructions: HelloFresh's "Markdown" fields can hold raw HTML,
+        # so convert the HTML (else escape the plain text) instead of passing it on.
+        description=html_to_markdown(data.get("descriptionHTML"))
+        or _plain_to_markdown(data.get("description") or data.get("descriptionMarkdown")),
         description_html=data.get("descriptionHTML") or "",
         image_url=data.get("imageLink"),
         website_url=data.get("websiteUrl") or "",

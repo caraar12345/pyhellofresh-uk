@@ -450,6 +450,7 @@ async def run(args: argparse.Namespace) -> int:
             if rec is None:
                 raise Skip("get_recipe failed")
             alerts = 0
+            r.expect(not RAW_HTML.search(rec.description), f"raw HTML in description: {rec.description!r}")
             for step in rec.steps:
                 md = step.instructions_markdown
                 r.expect(md.strip(), f"step {step.index}: empty Markdown")

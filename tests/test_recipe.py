@@ -191,3 +191,25 @@ async def test_get_recipes_cancels_the_rest_when_one_fails(monkeypatch: pytest.M
             await client.get_recipes(["a", "bad", "b"])
         # Cancelled and finished before the error reached the caller.
         assert sorted(cancelled) == ["a", "b"]
+
+
+def test_description_is_generated_markdown_not_raw_api_text() -> None:
+    recipe = _parse_recipe(
+        {
+            "id": "x",
+            "descriptionMarkdown": "<b>raw</b> <img src=x onerror=alert(1)>",
+            "descriptionHTML": "<p>Rich <strong>salmon</strong> &amp; 2*3 <img src=x onerror=y></p>",
+            "description": "Rich salmon",
+        }
+    )
+    assert recipe.description == "Rich **salmon** & 2\\*3"
+
+
+def test_description_falls_back_to_escaped_plain_text() -> None:
+    assert _parse_recipe({"id": "x", "description": "A <b>bold</b> *claim*"}).description == (
+        "A \\<b\\>bold\\</b\\> \\*claim\\*"
+    )
+    assert _parse_recipe({"id": "x", "descriptionMarkdown": "<i>x</i>"}).description == (
+        "\\<i\\>x\\</i\\>"
+    )
+    assert _parse_recipe({"id": "x"}).description == ""

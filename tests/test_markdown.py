@@ -170,3 +170,22 @@ def test_link_destination_encoding_keeps_normal_urls() -> None:
     assert html_to_markdown('<p><a href="https://e.test/a(b)\\c">r</a></p>') == (
         "[r](https://e.test/a%28b%29%5Cc)"
     )
+
+
+def test_self_closing_skip_tags_keep_the_rest() -> None:
+    html = "<p>Before</p><style/><p>After <strong>garlic</strong></p><script/><template/>"
+    assert html_to_markdown(html) == "Before\n\nAfter **garlic**"
+
+
+@pytest.mark.parametrize(
+    ("html", "expected"),
+    [
+        ("<p><em><strong>x</strong></em></p>", "***x***"),
+        ("<p><strong><em>x</em></strong></p>", "***x***"),
+        ("<p><em><em>x</em></em></p>", "*x*"),
+        ("<p><strong><b>x</b></strong></p>", "**x**"),
+        ("<p><em><strong><em>x</em></strong></em></p>", "***x***"),
+    ],
+)
+def test_nested_emphasis(html: str, expected: str) -> None:
+    assert html_to_markdown(html) == expected

@@ -133,6 +133,10 @@ class _MarkdownParser(HTMLParser):
             self._close_inline(tag)
 
     def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        # A self-closing <script/>, <style/> or <template/> has no content and no end
+        # tag; counting it as opened would drop everything after it.
+        if tag in _SKIP_CONTENT:
+            return
         self.handle_starttag(tag, attrs)
 
     def handle_data(self, data: str) -> None:
@@ -264,7 +268,20 @@ def _render_inline(tag: str, inner: str, attrs: dict[str, str]) -> str:
             return f"{lead}[{core}]({quote(href, safe=_HREF_SAFE)}){trail}"
         return f"{lead}{core}{trail}"
     marker = _EMPHASIS[tag]
-    # Already wrapped in the same marker (e.g. <strong><b>x</b></strong>).
-    if core.startswith(marker) and core.endswith(marker) and len(core) > 2 * len(marker):
+    if _already_wrapped(core, marker):
         return f"{lead}{core}{trail}"
     return f"{lead}{marker}{core}{marker}{trail}"
+
+
+def _already_wrapped(core: str, marker: str) -> bool:
+    """Whether ``core`` is already wrapped in ``marker`` (e.g. ``<strong><b>x</b></strong>``).
+
+    For italics, count the asterisk runs at each end: ``*x*`` and ``***x***`` are
+    already italic, but ``**x**`` is only bold (``<em><strong>x</strong></em>``
+    must become ``***x***``).
+    """
+    if marker == "*":
+        lead_run = len(core) - len(core.lstrip("*"))
+        trail_run = len(core) - len(core.rstrip("*"))
+        return lead_run % 2 == 1 and trail_run % 2 == 1 and len(core) > lead_run + trail_run
+    return core.startswith(marker) and core.endswith(marker) and len(core) > 2 * len(marker)

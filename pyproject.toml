@@ -1,6 +1,6 @@
 [project]
 name = "pyhellofresh-uk"
-version = "0.1.8"
+version = "0.2.0"
 description = "Async Python library for the HelloFresh UK API"
 readme = "README.md"
 license = { text = "MIT" }

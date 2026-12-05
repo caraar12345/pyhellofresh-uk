@@ -50,7 +50,7 @@ HelloFresh uses Cloudflare bot protection. The client works around this with:
 1. A dedicated `aiohttp.ClientSession(cookie_jar=aiohttp.CookieJar())` — the non-default jar retains CF cookies across requests.
 2. A browser-like GET to `/login` with `Sec-Fetch-Mode: navigate` headers before authenticating, to seed CF cookies.
 3. Optional FlareSolverr support (`flaresolverr_url` kwarg) for harder CF challenges — used **only** for this pre-visit, not for auth or API calls.
-4. A retry in `_request()`: on HTTP 403 with `text/html` content-type, re-acquire CF cookies and retry once.
+4. A retry in `_request()`, only when FlareSolverr is configured: on HTTP 403 with `text/html` content-type, re-acquire CF cookies and retry once. `_refresh_cf_cookies()` serialises this behind `_cf_lock` and skips the solve if the cookies were renewed after the blocked request started (`_cf_cookies_at`), so a burst of blocked requests (e.g. `get_recipes`) starts one FlareSolverr solve, not one each.
 
 ### Diagnostics
 
@@ -63,11 +63,20 @@ A 403 on login or on an API call raises `CloudflareBlockError` whose message car
 ### Authentication
 
 - `POST /gw/login` → returns `access_token` (expires ~30 min) + `refresh_token` (expires ~60 days).
-- Token refresh uses Auth0 (`hellofresh-live.eu.auth0.com`, client ID `B1n0Q24hv7e4AHc7yG1WwQyuMvpCAIya`). On refresh failure, falls back to full email/password re-auth.
+- Token refresh uses Auth0 (`hellofresh-live.eu.auth0.com`, client ID `B1n0Q24hv7e4AHc7yG1WwQyuMvpCAIya`). On refresh failure (including a 200 that isn't a usable token response), falls back to full email/password re-auth. If Auth0 rotates the refresh token, `refresh_expires_at` is reset (`refresh_token_expires_in` if sent, else 60 days, `_REFRESH_TOKEN_LIFETIME`); otherwise the old expiry is kept.
 - `_ensure_token()` is called before every API request; it refreshes proactively 60 s before expiry.
 - An API 401 (token revoked server-side, or the local clock behind) is retried once: `_renew_rejected_token()` marks a *copy* of the token expired and renews it under `_token_lock` (refresh, else full login), unless a concurrent request already replaced it. A second 401 raises `AuthenticationError`, which the HA integration turns into a re-auth prompt, so don't raise it on the first 401.
 - `set_token(token)` lets callers inject a stored token (used by the HA integration to avoid re-auth on startup).
 - `client.token` (read-only property, `AuthToken | None`) is the token currently in use. It changes after a refresh or re-login, so the HA integration reads it after updates to save rotated tokens back to its config entry. Keep this name: the HA repo depends on it.
+
+### Unexpected responses
+
+Callers (the HA integration) catch `HelloFreshError`, so nothing should escape as a bare `KeyError`/`TypeError`:
+
+- `_read_json()`: a response that isn't JSON (e.g. a 200 maintenance page) raises `ApiError` with `_describe_failure()` details. FlareSolverr's answer gets the same treatment.
+- `_parsing(what)` wraps every place that reads response fields and turns `KeyError`/`TypeError`/`ValueError`/`AttributeError`/`IndexError` into `ApiError(200, "Unexpected <what> response (...)")`. The message names a missing key but never quotes values (a login response holds tokens). Don't wrap code that raises deliberate `ValueError`s (e.g. missing `customer_plan_id`).
+- Optional objects use `x.get(k) or {}`, because the API may send `null` instead of leaving a key out (`product`, `deliveryOption`, `specs`, `selection`, `recipe`).
+- `CustomerInfo.active_subscription_id` is `None` when the account has no active subscription; `get_recipes_for_week` then raises `ValueError` unless `subscription_id` is passed.
 
 ### Key API endpoints
 

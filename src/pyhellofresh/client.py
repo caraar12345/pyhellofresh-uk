@@ -6,10 +6,12 @@ import asyncio
 import logging
 import re
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import replace
-from html import escape
 from datetime import UTC, date, datetime, timedelta
-from typing import Literal
+from html import escape
+from typing import Any, Literal
 from urllib.parse import quote
 
 import aiohttp
@@ -42,6 +44,8 @@ _AUTH0_CLIENT_ID = "B1n0Q24hv7e4AHc7yG1WwQyuMvpCAIya"
 _COUNTRY = "GB"
 _LOCALE = "en-GB"
 _TOKEN_EXPIRY_BUFFER = timedelta(seconds=60)
+# Lifetime of a HelloFresh refresh token, used when Auth0 issues a new one without saying.
+_REFRESH_TOKEN_LIFETIME = timedelta(days=60)
 _WEEK_RE = re.compile(r"^(\d{4})-W(\d{2})$")
 _MAX_CONCURRENT_RECIPES = 4
 _BODY_SNIPPET_CHARS = 300
@@ -106,6 +110,10 @@ class HelloFreshClient:
         self._token: AuthToken | None = None
         self._token_lock = asyncio.Lock()
         self._recipe_semaphore = asyncio.Semaphore(_MAX_CONCURRENT_RECIPES)
+        # Serialises Cloudflare cookie refreshes; _cf_cookies_at (time.monotonic())
+        # lets a request skip the refresh when another one already did it.
+        self._cf_lock = asyncio.Lock()
+        self._cf_cookies_at = 0.0
 
     def _ensure_session(self) -> aiohttp.ClientSession:
         if self._session is None or self._session.closed:
@@ -147,6 +155,7 @@ class HelloFreshClient:
         except Exception as err:  # noqa: BLE001
             _LOGGER.debug("CF pre-visit failed (continuing): %s", err)
 
+        self._cf_cookies_at = time.monotonic()
         return _USER_AGENT
 
     async def _acquire_cf_cookies_via_flaresolverr(
@@ -163,7 +172,14 @@ class HelloFreshClient:
             json={"cmd": "request.get", "url": f"{_BASE_URL}/login", "maxTimeout": 60000},
             timeout=_FLARESOLVERR_TIMEOUT,
         ) as resp:
-            fls = await resp.json()
+            try:
+                fls = await resp.json(content_type=None)
+            except ValueError as err:
+                raise ApiError(
+                    resp.status, f"FlareSolverr did not answer with JSON ({await _describe_failure(resp)})"
+                ) from err
+        if not isinstance(fls, dict):
+            raise ApiError(0, "FlareSolverr answered with unexpected JSON")
 
         solution = fls.get("solution") or {}
         _LOGGER.debug(
@@ -176,7 +192,11 @@ class HelloFreshClient:
         if fls.get("status") != "ok":
             raise ApiError(0, f"FlareSolverr: {fls.get('message', 'unknown error')}")
 
-        cookies = {c["name"]: c["value"] for c in solution.get("cookies", [])}
+        cookies = {
+            c["name"]: c["value"]
+            for c in solution.get("cookies") or []
+            if isinstance(c, dict) and "name" in c and "value" in c
+        }
         if cookies:
             session.cookie_jar.update_cookies(cookies, URL(f"{_BASE_URL}/"))
         # Names only: cookie values are credentials.
@@ -187,9 +207,24 @@ class HelloFreshClient:
             "cf_clearance" in cookies,
         )
 
-        user_agent = solution.get("userAgent", _USER_AGENT)
+        user_agent = solution.get("userAgent") or _USER_AGENT
         _log_client_hint_consistency(user_agent)
+        self._cf_cookies_at = time.monotonic()
         return user_agent
+
+    async def _refresh_cf_cookies(self, since: float) -> None:
+        """Re-acquire Cloudflare cookies once for requests blocked at the same time.
+
+        ``since`` is when the blocked request started. If the cookies were renewed
+        after that (by a concurrent request, or a login), they are used as they are,
+        so a burst of blocked requests (e.g. ``get_recipes``) starts one FlareSolverr
+        solve instead of one each.
+        """
+        async with self._cf_lock:
+            if self._cf_cookies_at > since:
+                _LOGGER.debug("Cloudflare cookies already refreshed by a concurrent request")
+                return
+            await self._acquire_cf_cookies()
 
     # ------------------------------------------------------------------
     # Authentication
@@ -238,17 +273,18 @@ class HelloFreshClient:
             if resp.status != 200:
                 text = await resp.text()
                 raise ApiError(resp.status, text)
-            data = await resp.json()
+            data = await _read_json(resp)
 
-        issued_at = datetime.fromtimestamp(data["issued_at"], tz=UTC)
-        token = AuthToken(
-            access_token=data["access_token"],
-            refresh_token=data["refresh_token"],
-            token_type=data["token_type"],
-            expires_at=issued_at + timedelta(seconds=data["expires_in"]),
-            refresh_expires_at=issued_at + timedelta(seconds=data["refresh_expires_in"]),
-            customer_id=data["user_data"]["id"],
-        )
+        with _parsing("login"):
+            issued_at = datetime.fromtimestamp(data["issued_at"], tz=UTC)
+            token = AuthToken(
+                access_token=data["access_token"],
+                refresh_token=data["refresh_token"],
+                token_type=data["token_type"],
+                expires_at=issued_at + timedelta(seconds=data["expires_in"]),
+                refresh_expires_at=issued_at + timedelta(seconds=data["refresh_expires_in"]),
+                customer_id=data["user_data"]["id"],
+            )
         self._token = token
         return token
 
@@ -265,21 +301,36 @@ class HelloFreshClient:
             if resp.status != 200:
                 _LOGGER.debug("Auth0 refresh rejected: %s", await _describe_failure(resp))
                 raise AuthenticationError("Refresh token is invalid or expired")
-            data = await resp.json()
+            try:
+                data = await resp.json(content_type=None)
+                token = self._token_from_refresh(data, refresh_token)
+            except (ValueError, KeyError, TypeError, AttributeError) as err:
+                # Type only: the body of a token response holds credentials.
+                _LOGGER.debug("Auth0 refresh answered unexpectedly: %s", type(err).__name__)
+                raise AuthenticationError("Auth0 refresh returned an unexpected response") from err
 
-        now = datetime.now(tz=UTC)
-        token = AuthToken(
-            access_token=data["access_token"],
-            refresh_token=data.get("refresh_token", refresh_token),
-            token_type=data.get("token_type", "Bearer"),
-            expires_at=now + timedelta(seconds=data["expires_in"]),
-            refresh_expires_at=self._token.refresh_expires_at
-            if self._token
-            else now + timedelta(days=60),
-            customer_id=self._token.customer_id if self._token else "",
-        )
         self._token = token
         return token
+
+    def _token_from_refresh(self, data: dict, old_refresh_token: str) -> AuthToken:
+        now = datetime.now(tz=UTC)
+        new_refresh_token = data.get("refresh_token") or old_refresh_token
+        if new_refresh_token != old_refresh_token or self._token is None:
+            # A rotated refresh token has its own lifetime; the old expiry no longer applies.
+            lifetime = data.get("refresh_token_expires_in")
+            refresh_expires_at = now + (
+                timedelta(seconds=lifetime) if lifetime else _REFRESH_TOKEN_LIFETIME
+            )
+        else:
+            refresh_expires_at = self._token.refresh_expires_at
+        return AuthToken(
+            access_token=data["access_token"],
+            refresh_token=new_refresh_token,
+            token_type=data.get("token_type") or "Bearer",
+            expires_at=now + timedelta(seconds=data["expires_in"]),
+            refresh_expires_at=refresh_expires_at,
+            customer_id=self._token.customer_id if self._token else "",
+        )
 
     async def _ensure_token(self) -> str:
         # Serialise so concurrent requests (e.g. get_recipes) share one
@@ -322,7 +373,9 @@ class HelloFreshClient:
     # ------------------------------------------------------------------
 
     async def _request(self, path: str, params: dict) -> dict:
-        """Authenticated GET with up to two retries.
+        """Authenticated GET returning the JSON body, with up to two retries.
+
+        A response that isn't JSON raises ``ApiError``.
 
         * HTTP 401: the access token is renewed (refresh, else a full login) and
           the request retried once. A second 401 raises ``AuthenticationError``.
@@ -370,7 +423,7 @@ class HelloFreshClient:
                 elif resp.status != 200:
                     raise ApiError(resp.status, await resp.text())
                 else:
-                    return await resp.json()
+                    return await _read_json(resp)
 
             # Retry outside the ``async with`` so the rejected response is released first.
             if retry == "auth":
@@ -380,7 +433,7 @@ class HelloFreshClient:
             else:
                 cf_retried = True
                 _LOGGER.debug("Cloudflare block on API call, refreshing cookies via FlareSolverr")
-                await self._acquire_cf_cookies()
+                await self._refresh_cf_cookies(started)
 
         raise CloudflareBlockError(f"Cloudflare block persisted after cookie refresh for {path}")
 
@@ -411,16 +464,18 @@ class HelloFreshClient:
     async def get_customer_info(self) -> CustomerInfo:
         """Return customer account information."""
         data = await self._request("/gw/api/customers/me/info", self._std_params())
-        return CustomerInfo(
-            id=data["id"],
-            uuid=data["uuid"],
-            first_name=data["firstName"],
-            last_name=data["lastName"],
-            email=data["email"],
-            active_subscription_id=data["activeSubscriptionId"],
-            subscription_ids=data["subscriptionIds"],
-            customer_plan_ids=data["customerPlanIds"],
-        )
+        with _parsing("customer info"):
+            return CustomerInfo(
+                id=data["id"],
+                uuid=data["uuid"],
+                first_name=data["firstName"],
+                last_name=data["lastName"],
+                email=data["email"],
+                # None when the account has no active subscription.
+                active_subscription_id=data.get("activeSubscriptionId"),
+                subscription_ids=list(data.get("subscriptionIds") or []),
+                customer_plan_ids=list(data.get("customerPlanIds") or []),
+            )
 
     async def get_last_delivery(self, subscription_id: int) -> WeeklyDelivery | None:
         """Return the most recently delivered week with its meals.
@@ -442,11 +497,12 @@ class HelloFreshClient:
                     "subscription": str(subscription_id),
                 }),
             )
-            for entry in data.get("weeks", []):
-                meals = _parse_meals(entry.get("meals", []))
-                if meals:
-                    return WeeklyDelivery(week=entry["week"], meals=meals)
-            from_week = data.get("nextWeek")
+            with _parsing("past deliveries"):
+                for entry in data.get("weeks") or []:
+                    meals = _parse_meals(entry.get("meals") or [])
+                    if meals:
+                        return WeeklyDelivery(week=entry["week"], meals=meals)
+                from_week = data.get("nextWeek")
             if not from_week:
                 break
 
@@ -478,7 +534,8 @@ class HelloFreshClient:
         Returns None if all upcoming deliveries are past their cutoff.
         """
         items = await self._get_delivery_items()
-        next_item = _find_next_changeable_delivery(items)
+        with _parsing("deliveries"):
+            next_item = _find_next_changeable_delivery(items)
         if next_item is None:
             return None
         return await self._build_upcoming_delivery(next_item, subscription_id, customer_plan_id)
@@ -493,7 +550,8 @@ class HelloFreshClient:
             data = await self._request(
                 f"/gw/recipes/recipes/{quote(recipe_id, safe='')}", self._std_params()
             )
-        return _parse_recipe(data)
+        with _parsing(f"recipe {recipe_id}"):
+            return _parse_recipe(data)
 
     async def get_recipes(self, recipe_ids: list[str]) -> list[Recipe]:
         """Fetch several recipes concurrently (at most 4 in flight), preserving input order.
@@ -548,6 +606,10 @@ class HelloFreshClient:
                 subscription_id = info.active_subscription_id
             if customer_plan_id is None:
                 customer_plan_id = info.customer_plan_ids[0] if info.customer_plan_ids else ""
+        if subscription_id is None:
+            raise ValueError(
+                "The account has no active subscription; pass subscription_id explicitly"
+            )
 
         if is_last:
             last = await self.get_last_delivery(subscription_id)
@@ -586,7 +648,8 @@ class HelloFreshClient:
             # returns W47), so start from the week before to include ``week``.
             self._std_params(rangeStart=_previous_iso_week(week), rangeEnd=week),
         )
-        item = next((i for i in data.get("items", []) if i.get("id") == week), None)
+        with _parsing("deliveries"):
+            item = next((i for i in data.get("items") or [] if i.get("id") == week), None)
         if item is not None and item.get("status") != "DELIVERED":
             if not customer_plan_id:
                 raise ValueError("customer_plan_id is required for weeks not yet delivered")
@@ -601,9 +664,10 @@ class HelloFreshClient:
                 "subscription": str(subscription_id),
             }),
         )
-        for entry in past.get("weeks", []):
-            if entry.get("week") == week:
-                return _parse_meals(entry.get("meals", []))
+        with _parsing("past deliveries"):
+            for entry in past.get("weeks") or []:
+                if entry.get("week") == week:
+                    return _parse_meals(entry.get("meals") or [])
         return []
 
 
@@ -621,7 +685,11 @@ class HelloFreshClient:
             "/gw/api/customers/me/deliveries",
             self._std_params(rangeStart=range_start, rangeEnd=range_end),
         )
-        return data.get("items", [])
+        with _parsing("deliveries"):
+            items = data.get("items") or []
+            if not isinstance(items, list) or not all(isinstance(i, dict) for i in items):
+                raise TypeError("items is not a list of objects")
+        return items
 
     async def _build_upcoming_delivery(
         self,
@@ -630,36 +698,40 @@ class HelloFreshClient:
         customer_plan_id: str,
     ) -> UpcomingDelivery:
         """Fetch the menu for a delivery item and return an UpcomingDelivery."""
-        week = item["id"]
-        cutoff_date = datetime.fromisoformat(item["cutoffDate"])
-        delivery_date = datetime.fromisoformat(item["deliveryDate"])
-        status = item.get("status", "")
-        product = item.get("product", {})
-        delivery_option = item.get("deliveryOption", {})
+        with _parsing("delivery"):
+            week = item["id"]
+            cutoff_date = datetime.fromisoformat(item["cutoffDate"])
+            delivery_date = datetime.fromisoformat(item["deliveryDate"])
+            status = item.get("status") or ""
+            # ``or {}``: the API may send null rather than leave a key out.
+            product = item.get("product") or {}
+            delivery_option = item.get("deliveryOption") or {}
+            servings = (product.get("specs") or {}).get("size") or 2
 
         menu_data = await self._request(
             "/gw/my-deliveries/menu",
             {
                 "customerPlanId": customer_plan_id,
-                "delivery-option": delivery_option.get("handle", ""),
+                "delivery-option": delivery_option.get("handle") or "",
                 "exclude": "",
                 "exclude-feedback": "true",
                 "include-filters": "true",
                 "include-future-feedback": "false",
                 "locale": _LOCALE,
                 "preference": "chefschoice",
-                "product-sku": product.get("handle", ""),
-                "servings": str(product.get("specs", {}).get("size", 2)),
+                "product-sku": product.get("handle") or "",
+                "servings": str(servings),
                 "subscription": str(subscription_id),
                 "week": week,
             },
         )
 
-        selected = [
-            _parse_meal_from_menu(m)
-            for m in menu_data.get("meals", [])
-            if m.get("selection") and m["selection"].get("quantity", 0) > 0
-        ]
+        with _parsing("menu"):
+            selected = [
+                _parse_meal_from_menu(m)
+                for m in menu_data.get("meals") or []
+                if ((m.get("selection") or {}).get("quantity") or 0) > 0
+            ]
 
         return UpcomingDelivery(
             week=week,
@@ -680,6 +752,32 @@ def _url_origin(url: str) -> str:
         return str(URL(url).origin())
     except ValueError:
         return "<unparseable URL>"
+
+
+@contextmanager
+def _parsing(what: str) -> Iterator[None]:
+    """Turn a response that doesn't have the expected shape into ``ApiError``.
+
+    Missing keys, nulls and wrong types would otherwise surface as ``KeyError``,
+    ``TypeError`` and so on, which callers catching ``HelloFreshError`` miss.
+    The message names the missing key but no other detail: an error message can
+    quote values, and a login response holds tokens.
+    """
+    try:
+        yield
+    except (KeyError, TypeError, ValueError, AttributeError, IndexError) as err:
+        detail = f"missing {err}" if isinstance(err, KeyError) else type(err).__name__
+        raise ApiError(200, f"Unexpected {what} response ({detail})") from err
+
+
+async def _read_json(resp: aiohttp.ClientResponse) -> Any:
+    """The response's JSON body; ``ApiError`` (with details) when it isn't JSON."""
+    try:
+        return await resp.json()
+    except (aiohttp.ContentTypeError, ValueError) as err:
+        raise ApiError(
+            resp.status, f"Expected a JSON response ({await _describe_failure(resp)})"
+        ) from err
 
 
 def _cookie_names(session: aiohttp.ClientSession) -> list[str]:
@@ -818,7 +916,7 @@ def _parse_meals(raw: list[dict]) -> list[Meal]:
 
 
 def _parse_meal_from_menu(item: dict) -> Meal:
-    r = item.get("recipe", {})
+    r = item.get("recipe") or {}
     return Meal(
         id=r["id"],
         name=r["name"],

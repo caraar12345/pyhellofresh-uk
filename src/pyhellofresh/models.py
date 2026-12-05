@@ -26,7 +26,7 @@ class CustomerInfo:
     first_name: str
     last_name: str
     email: str
-    active_subscription_id: int
+    active_subscription_id: int | None  # None: no active subscription
     subscription_ids: list[int]
     customer_plan_ids: list[str]
 

@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import itertools
 import json
 import logging
 import os
@@ -174,17 +175,36 @@ def load_token(path: Path) -> AuthToken | None:
     return token
 
 
+def write_private_json(path: Path, data: Any) -> None:
+    """Write JSON readable only by the owner (0600): tokens and account data."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    # O_CREAT's mode only applies to new files; tighten an existing one too.
+    os.fchmod(fd, 0o600)
+    with os.fdopen(fd, "w") as fh:
+        json.dump(data, fh, indent=2, default=str)
+
+
 def save_token(path: Path, token: AuthToken) -> None:
     data = asdict(token)
     data["expires_at"] = token.expires_at.isoformat()
     data["refresh_expires_at"] = token.refresh_expires_at.isoformat()
     path.parent.mkdir(parents=True, exist_ok=True)
-    # Create with 0600 so the refresh token isn't world-readable.
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    # O_CREAT's mode only applies to new files; tighten an existing one too.
-    os.fchmod(fd, 0o600)
-    with os.fdopen(fd, "w") as fh:
-        json.dump(data, fh, indent=2)
+    write_private_json(path, data)
+
+
+def dump_responses(client: HelloFreshClient, dump_dir: Path) -> None:
+    """Save every API response the client receives as ``NN-<path>[-<week>].json`` (0600)."""
+    original = client._request
+    counter = itertools.count(1)
+
+    async def dumping_request(path: str, params: dict) -> Any:
+        data = await original(path, params)
+        week = params.get("week") or params.get("from") or params.get("rangeEnd") or ""
+        label = re.sub(r"[^\w.-]+", "_", f"{path.strip('/')}-{week}".strip("-"))
+        write_private_json(dump_dir / f"{next(counter):02d}-{label}.json", data)
+        return data
+
+    client._request = dumping_request  # type: ignore[method-assign]
 
 
 # ----------------------------------------------------------------------
@@ -211,15 +231,14 @@ async def run(args: argparse.Namespace) -> int:
     r = Runner(args.verbose)
     dump_dir: Path | None = args.dump
     if dump_dir:
-        dump_dir.mkdir(parents=True, exist_ok=True)
-
-    def dump(name: str, data: Any) -> None:
-        if dump_dir:
-            (dump_dir / f"{name}.json").write_text(json.dumps(data, indent=2, default=str))
+        dump_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
 
     async with HelloFreshClient(
         email, password, flaresolverr_url=os.environ.get("HELLOFRESH_FLARESOLVERR_URL")
     ) as client:
+        if dump_dir:
+            dump_responses(client, dump_dir)
+
         # -- auth -------------------------------------------------------
         async def auth() -> None:
             cached = load_token(args.token_cache) if args.token_cache else None
@@ -376,7 +395,6 @@ async def run(args: argparse.Namespace) -> int:
 
         async def raw_recipe() -> dict:
             raw = await client._request(f"/gw/recipes/recipes/{recipe_id}", client._std_params())
-            dump(f"recipe-{recipe_id}", raw)
             keys = set(raw)
             missing_required = REQUIRED_RECIPE_KEYS - keys
             r.expect(not missing_required, f"missing keys the parser needs: {sorted(missing_required)}")
@@ -574,7 +592,8 @@ def main() -> None:
                         help="skip the forced Auth0 refresh, which falls back to a full login "
                              "while Auth0 rejects the token; with --token-cache this makes no login at all")
     parser.add_argument("--dump", type=Path, metavar="DIR",
-                        help="save raw API responses here (contains account data)")
+                        help="save every raw API response here, one JSON file each (0600; "
+                             "contains account data such as your name and email)")
     parser.add_argument("-v", "--verbose", action="store_true", help="show details for every check")
     parser.add_argument("--debug", action="store_true", help="enable library debug logging")
     args = parser.parse_args()

@@ -14,7 +14,7 @@ src/pyhellofresh/
 tests/             # pytest + aioresponses; fixtures/ holds trimmed real API responses
 scripts/live_check.py  # read-only checks against the real API with your account (see below)
 pyproject.toml     # uv project, build backend: hatchling
-.github/workflows/publish.yml  # Publishes to PyPI on GitHub release (OIDC trusted publisher)
+.github/workflows/publish.yml  # Auto-release on push to main when the version is new (PyPI OIDC trusted publisher)
 ```
 
 ## Development
@@ -39,7 +39,11 @@ It covers login, Auth0 refresh (forced by back-dating the token), customer info,
 
 ## Publishing
 
-Create a GitHub release — the `publish.yml` workflow fires automatically and publishes to PyPI via OIDC (no API token needed). Bump `version` in `pyproject.toml` before tagging.
+Bump `version` in `pyproject.toml` and push (or merge) to `main`. `publish.yml` (workflow "Release") checks whether tag `v<version>` exists; if not it runs the tests, builds, publishes to PyPI via OIDC (no API token), then creates the tag and a GitHub release with the wheel and sdist attached. Pushes that don't change the version stop after the check. `workflow_dispatch` reruns it by hand. Don't create releases or tags by hand: the tag then exists and nothing is published.
+
+The release notes come from Claude Haiku 5.5 (`claude -p --model claude-haiku-5-5 --tools ""`, Claude Code pinned in the workflow), given the commits, diffstat and `src/`+`pyproject.toml` diff since the previous `v*` tag. It authenticates with the `CLAUDE_OAUTH_TOKEN` repo secret (a `claude setup-token` token, passed as `CLAUDE_CODE_OAUTH_TOKEN`). If Claude fails, the notes fall back to the commit list and the release still goes out.
+
+Keep the workflow file named `publish.yml`: PyPI's trusted publisher is registered against that filename. Publishing and the release live in one workflow because a release created with `GITHUB_TOKEN` doesn't trigger other workflows. PyPI runs before the tag (with `skip-existing`), so a failed release step can simply be rerun.
 
 ## Architecture notes
 

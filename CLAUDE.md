@@ -65,6 +65,7 @@ A 403 on login or on an API call raises `CloudflareBlockError` whose message car
 - `POST /gw/login` → returns `access_token` (expires ~30 min) + `refresh_token` (expires ~60 days).
 - Token refresh uses Auth0 (`hellofresh-live.eu.auth0.com`, client ID `B1n0Q24hv7e4AHc7yG1WwQyuMvpCAIya`). On refresh failure, falls back to full email/password re-auth.
 - `_ensure_token()` is called before every API request; it refreshes proactively 60 s before expiry.
+- An API 401 (token revoked server-side, or the local clock behind) is retried once: `_renew_rejected_token()` marks a *copy* of the token expired and renews it under `_token_lock` (refresh, else full login), unless a concurrent request already replaced it. A second 401 raises `AuthenticationError`, which the HA integration turns into a re-auth prompt, so don't raise it on the first 401.
 - `set_token(token)` lets callers inject a stored token (used by the HA integration to avoid re-auth on startup).
 
 ### Key API endpoints

@@ -6,6 +6,7 @@ import asyncio
 import logging
 import re
 import time
+from dataclasses import replace
 from html import escape
 from datetime import UTC, date, datetime, timedelta
 from typing import Literal
@@ -312,11 +313,20 @@ class HelloFreshClient:
     # ------------------------------------------------------------------
 
     async def _request(self, path: str, params: dict) -> dict:
-        """Authenticated GET with one CF-cookie retry on HTML 403."""
+        """Authenticated GET with up to two retries.
+
+        * HTTP 401: the access token is renewed (refresh, else a full login) and
+          the request retried once. A second 401 raises ``AuthenticationError``.
+        * HTTP 403 with an HTML body, when FlareSolverr is configured: Cloudflare
+          cookies are re-acquired and the request retried once.
+        """
         session = self._ensure_session()
         access_token = await self._ensure_token()
+        auth_retried = cf_retried = False
 
-        for attempt in range(2):
+        # At most one auth retry and one Cloudflare retry, so three attempts.
+        for _ in range(3):
+            retry = None
             started = time.monotonic()
             async with session.get(
                 f"{_BASE_URL}{path}",
@@ -335,30 +345,51 @@ class HelloFreshClient:
                     resp.headers.get("Content-Type", ""),
                 )
                 if resp.status == 401:
-                    raise AuthenticationError("Access token rejected by API")
-
-                if resp.status == 403:
+                    if auth_retried:
+                        raise AuthenticationError("Access token rejected by API")
+                    retry = "auth"
+                elif resp.status == 403:
                     content_type = resp.headers.get("Content-Type", "")
-                    if "text/html" in content_type and self._flaresolverr_url and attempt == 0:
-                        _LOGGER.debug(
-                            "Cloudflare block on API call, refreshing cookies via FlareSolverr"
-                        )
-                        await self._acquire_cf_cookies()
-                        continue
-                    text = await resp.text()
-                    if "text/html" in content_type:
+                    if "text/html" in content_type and self._flaresolverr_url and not cf_retried:
+                        retry = "cloudflare"
+                    elif "text/html" in content_type:
                         raise CloudflareBlockError(
                             f"Cloudflare blocked request to {path} ({await _describe_failure(resp)})"
                         )
-                    raise ApiError(resp.status, text)
+                    else:
+                        raise ApiError(resp.status, await resp.text())
+                elif resp.status != 200:
+                    raise ApiError(resp.status, await resp.text())
+                else:
+                    return await resp.json()
 
-                if resp.status != 200:
-                    text = await resp.text()
-                    raise ApiError(resp.status, text)
-
-                return await resp.json()
+            # Retry outside the ``async with`` so the rejected response is released first.
+            if retry == "auth":
+                auth_retried = True
+                _LOGGER.debug("GET %s was refused with HTTP 401; renewing the access token", path)
+                access_token = await self._renew_rejected_token(access_token)
+            else:
+                cf_retried = True
+                _LOGGER.debug("Cloudflare block on API call, refreshing cookies via FlareSolverr")
+                await self._acquire_cf_cookies()
 
         raise CloudflareBlockError(f"Cloudflare block persisted after cookie refresh for {path}")
+
+    async def _renew_rejected_token(self, rejected_access_token: str) -> str:
+        """Replace an access token the API refused, and return the new one.
+
+        The token may still look valid locally (revoked server-side, or the
+        clock is behind), so it is marked expired and renewed the usual way:
+        Auth0 refresh, falling back to a full login. If a concurrent request has
+        already replaced it, that token is used instead of renewing again.
+        """
+        async with self._token_lock:
+            if self._token is not None and self._token.access_token != rejected_access_token:
+                return self._token.access_token
+            if self._token is not None:
+                # A copy, so a token object the caller passed to set_token isn't changed.
+                self._token = replace(self._token, expires_at=datetime.fromtimestamp(0, tz=UTC))
+            return await self._ensure_token_locked()
 
     def _std_params(self, **extra: str | int) -> dict:
         """Standard params (country + locale) merged with extras."""

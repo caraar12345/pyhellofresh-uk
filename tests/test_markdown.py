@@ -116,3 +116,76 @@ def test_alert_edge_cases(html: str, expected: str) -> None:
 
 def test_alert_sentinel_cannot_be_forged() -> None:
     assert html_to_markdown("<p>a \x00TIP\x00 b</p>") == "a TIP b"
+
+
+@pytest.mark.parametrize(
+    ("html", "expected"),
+    [
+        ("<p>## Heat the oven</p>", "\\## Heat the oven"),
+        ("<p>###### six</p>", "\\###### six"),
+        ("<p>---</p>", "\\---"),
+        ("<p>- - -</p>", "\\- - -"),
+        ("<p>***</p>", "\\*\\*\\*"),
+        ("<p>Title<br>===</p>", "Title  \n\\==="),
+        ("<p>Title<br>--</p>", "Title  \n\\--"),
+        # Not line-start syntax: left alone.
+        ("<p>#hashtag</p>", "#hashtag"),
+        ("<p>10-15 mins</p>", "10-15 mins"),
+    ],
+)
+def test_repeated_line_start_markers_escaped(html: str, expected: str) -> None:
+    assert html_to_markdown(html) == expected
+
+
+@pytest.mark.parametrize(
+    ("html", "expected"),
+    [
+        ("<ul><li><p>one</p></li><li><p>two</p></li></ul>", "- one\n- two"),
+        ("<ol><li><p>a</p><p>more</p></li><li>b</li></ol>", "1. a\n  more\n2. b"),
+        ("<ul><li>parent<ul><li>child</li></ul></li><li>next</li></ul>", "- parent\n  - child\n- next"),
+        ("<ul><li>unclosed<li>second</ul>", "- unclosed\n- second"),
+    ],
+)
+def test_list_items_keep_their_marker(html: str, expected: str) -> None:
+    assert html_to_markdown(html) == expected
+
+
+def test_malformed_link_reduced_to_text() -> None:
+    assert html_to_markdown('<p><a href="https://[">x</a> ok</p>') == "x ok"
+
+
+def test_link_destination_cannot_inject_html() -> None:
+    html = (
+        '<p><a href="https://example.test/&#10;&#10;&lt;img&#9;src=x&#9;'
+        'onerror=&quot;alert`1`&quot;&gt;">x</a></p>'
+    )
+    md = html_to_markdown(html)
+    assert md == "[x](https://example.test/%0A%0A%3Cimg%09src=x%09onerror=%22alert%601%60%22%3E)"
+    assert "<" not in md and "\n" not in md
+
+
+def test_link_destination_encoding_keeps_normal_urls() -> None:
+    url = "https://www.hellofresh.co.uk/recipes/x-123?utm=a&b=%20c#step-2"
+    assert html_to_markdown(f'<p><a href="{url}">r</a></p>') == f"[r]({url})"
+    assert html_to_markdown('<p><a href="https://e.test/a(b)\\c">r</a></p>') == (
+        "[r](https://e.test/a%28b%29%5Cc)"
+    )
+
+
+def test_self_closing_skip_tags_keep_the_rest() -> None:
+    html = "<p>Before</p><style/><p>After <strong>garlic</strong></p><script/><template/>"
+    assert html_to_markdown(html) == "Before\n\nAfter **garlic**"
+
+
+@pytest.mark.parametrize(
+    ("html", "expected"),
+    [
+        ("<p><em><strong>x</strong></em></p>", "***x***"),
+        ("<p><strong><em>x</em></strong></p>", "***x***"),
+        ("<p><em><em>x</em></em></p>", "*x*"),
+        ("<p><strong><b>x</b></strong></p>", "**x**"),
+        ("<p><em><strong><em>x</em></strong></em></p>", "***x***"),
+    ],
+)
+def test_nested_emphasis(html: str, expected: str) -> None:
+    assert html_to_markdown(html) == expected

@@ -152,7 +152,9 @@ class HelloFreshClient:
         self, session: aiohttp.ClientSession
     ) -> str:
         assert self._flaresolverr_url is not None
-        _LOGGER.debug("Acquiring CF cookies via FlareSolverr at %s", self._flaresolverr_url)
+        _LOGGER.debug(
+            "Acquiring CF cookies via FlareSolverr at %s", _url_origin(self._flaresolverr_url)
+        )
         started = time.monotonic()
 
         async with session.post(
@@ -454,8 +456,18 @@ class HelloFreshClient:
         return _parse_recipe(data)
 
     async def get_recipes(self, recipe_ids: list[str]) -> list[Recipe]:
-        """Fetch several recipes concurrently (at most 4 in flight), preserving input order."""
-        return list(await asyncio.gather(*(self.get_recipe(r) for r in recipe_ids)))
+        """Fetch several recipes concurrently (at most 4 in flight), preserving input order.
+
+        If any fetch fails, the others are cancelled before the error is raised.
+        """
+        tasks = [asyncio.ensure_future(self.get_recipe(r)) for r in recipe_ids]
+        try:
+            return list(await asyncio.gather(*tasks))
+        except BaseException:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
 
     async def get_recipes_for_week(
         self,
@@ -621,6 +633,14 @@ class HelloFreshClient:
 # ------------------------------------------------------------------
 # Helpers
 # ------------------------------------------------------------------
+
+def _url_origin(url: str) -> str:
+    """Scheme, host and port only, for logs: drops user info, path and query."""
+    try:
+        return str(URL(url).origin())
+    except ValueError:
+        return "<unparseable URL>"
+
 
 def _cookie_names(session: aiohttp.ClientSession) -> list[str]:
     """Names of the cookies in the session's jar. Never the values: they are credentials."""

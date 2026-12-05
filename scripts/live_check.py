@@ -181,6 +181,8 @@ def save_token(path: Path, token: AuthToken) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     # Create with 0600 so the refresh token isn't world-readable.
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    # O_CREAT's mode only applies to new files; tighten an existing one too.
+    os.fchmod(fd, 0o600)
     with os.fdopen(fd, "w") as fh:
         json.dump(data, fh, indent=2)
 
@@ -385,6 +387,8 @@ async def run(args: argparse.Namespace) -> int:
             step_keys = set().union(*(s.keys() for s in raw.get("steps") or [{}]))
             if new := sorted(step_keys - KNOWN_STEP_KEYS):
                 r.warn(f"new step keys: {new}")
+            if raw.get("steps") and (gone := sorted(KNOWN_STEP_KEYS - step_keys)):
+                r.warn(f"step keys no longer returned: {gone}")
             md = [s["instructionsMarkdown"] for s in raw.get("steps") or [] if s.get("instructionsMarkdown")]
             if md and not any(RAW_HTML.search(x) for x in md):
                 r.info("instructionsMarkdown no longer contains HTML; could use it directly")
@@ -419,7 +423,8 @@ async def run(args: argparse.Namespace) -> int:
                         r.warn(f"{servings} servings: {raw_n - parsed_n} yield entries had unknown ingredient ids")
             servings = 2 if 2 in rec.yields else rec.available_servings[0]
             for a in rec.ingredients_for(servings):
-                r.info(f"  {a.amount:g} {a.unit} {a.ingredient.name}"
+                amount = "?" if a.amount is None else f"{a.amount:g}"
+                r.info(f"  {amount} {a.unit or ''} {a.ingredient.name}"
                        + ("" if a.ingredient.shipped else " (pantry)"))
 
             kcal = rec.nutrient("Energy (kcal)")

@@ -12,7 +12,9 @@ Safety properties:
 * Text is escaped, so characters in the recipe text such as ``*`` or ``[``
   cannot turn into Markdown formatting or links.
 * Links are only emitted for ``http``, ``https`` and ``mailto`` URLs; anything
-  else (e.g. ``javascript:``) is reduced to its text.
+  else (e.g. ``javascript:``, or a URL that can't be parsed) is reduced to its
+  text. Link destinations are percent-encoded, so they can't break out of the
+  link.
 * No HTML is passed through, so rendering the result with a Markdown renderer
   that allows raw HTML still cannot inject markup.
 
@@ -33,7 +35,7 @@ from __future__ import annotations
 
 import re
 from html.parser import HTMLParser
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 _BLOCK_TAGS = {"p", "div", "ul", "ol", "li", "h1", "h2", "h3", "h4", "h5", "h6", "blockquote"}
 _EMPHASIS = {"strong": "**", "b": "**", "em": "*", "i": "*"}
@@ -42,8 +44,17 @@ _SAFE_SCHEMES = {"http", "https", "mailto"}
 
 # Characters with inline meaning in CommonMark.
 _INLINE_ESCAPE = re.compile(r"([\\`*_\[\]<>|~])")
-# Constructs that only mean something at the start of a line.
-_LINE_START_ESCAPE = re.compile(r"^(\s*)(?:([#>+\-=])|(\d+)([.)]))(?=\s|$)", re.MULTILINE)
+# Constructs that only mean something at the start of a line: headings ("#",
+# "## x"), list markers, setext underlines and thematic breaks ("=", "---",
+# "- - -"). Escaping the first marker character is enough to disarm them all.
+_LINE_START_ESCAPE = re.compile(
+    r"^(\s*)(?:([#>+\-=])(?=\2*(?:\s|$))|(\d+)([.)])(?=\s|$))", re.MULTILINE
+)
+# Characters left unencoded in link destinations: URL delimiters and existing
+# %-escapes. Everything else that is not a letter, digit or "_.-~" is
+# percent-encoded, including spaces, control characters, quotes, "<", ">",
+# "(", ")" and backslash, so a destination can't end the link or carry raw HTML.
+_HREF_SAFE = "/:?#@!$&*+,;=%[]"
 _WHITESPACE = re.compile(r"[ \t\r\n\f]+")
 
 # Bold labels that become GFM alerts. Upper-case only, to match HelloFresh's
@@ -78,7 +89,8 @@ class _MarkdownParser(HTMLParser):
         # Stack of inline buffers; emphasis/link tags push a new buffer.
         self._stack: list[tuple[str, list[str], dict[str, str]]] = [("", [], {})]
         self._skip_depth = 0
-        self._lists: list[list[int | None]] = []  # [counter] per open list; None = bullet
+        # Per open list: [counter (None = bullet list), item still needs its marker].
+        self._lists: list[list] = []
         self._list_lines: list[str] = []
 
     # -- tag handling -------------------------------------------------
@@ -93,9 +105,11 @@ class _MarkdownParser(HTMLParser):
             self._append("\n")
         elif tag in ("ul", "ol"):
             self._flush_block()
-            self._lists.append([1 if tag == "ol" else None])
+            self._lists.append([1 if tag == "ol" else None, False])
         elif tag == "li":
             self._flush_block()
+            if self._lists:
+                self._lists[-1][1] = True
         elif tag in _BLOCK_TAGS:
             self._flush_block()
         elif tag in _EMPHASIS or tag == "a":
@@ -110,7 +124,9 @@ class _MarkdownParser(HTMLParser):
         if tag in ("ul", "ol"):
             self._end_list()
         elif tag == "li":
-            self._flush_block(list_item=True)
+            self._flush_block()
+            if self._lists:
+                self._lists[-1][1] = False
         elif tag in _BLOCK_TAGS:
             self._flush_block()
         elif tag in _EMPHASIS or tag == "a":
@@ -151,7 +167,7 @@ class _MarkdownParser(HTMLParser):
             if open_tag == tag:
                 return
 
-    def _flush_block(self, *, list_item: bool = False) -> None:
+    def _flush_block(self) -> None:
         while len(self._stack) > 1:
             self._close_inline(self._stack[-1][0])
         parts = self._stack[0][1]
@@ -165,14 +181,16 @@ class _MarkdownParser(HTMLParser):
         if not text:
             return
         indent = "  " * (len(self._lists) - 1)
-        counter = self._lists[-1]
-        if list_item and counter[0] is not None:
-            marker = f"{counter[0]}."
-            counter[0] += 1
-        elif list_item:
-            marker = "-"
+        state = self._lists[-1]
+        if state[1]:  # first text of the item: emit its marker
+            state[1] = False
+            if state[0] is not None:
+                marker = f"{state[0]}."
+                state[0] += 1
+            else:
+                marker = "-"
         else:
-            marker = " "  # stray text inside a list: continuation line
+            marker = " "  # later paragraph of the item, or stray text: continuation line
         line = indent + marker + " " + text.replace("\n", "\n" + indent + "   ")
         self._list_lines.append(line.rstrip() if marker == " " else line)
 
@@ -238,9 +256,12 @@ def _render_inline(tag: str, inner: str, attrs: dict[str, str]) -> str:
         return lead or trail
     if tag == "a":
         href = attrs.get("href", "").strip()
-        if urlparse(href).scheme.lower() in _SAFE_SCHEMES:
-            safe_href = href.replace(" ", "%20").replace("(", "%28").replace(")", "%29")
-            return f"{lead}[{core}]({safe_href}){trail}"
+        try:
+            scheme = urlparse(href).scheme.lower()
+        except ValueError:  # malformed, e.g. "https://["
+            scheme = ""
+        if scheme in _SAFE_SCHEMES:
+            return f"{lead}[{core}]({quote(href, safe=_HREF_SAFE)}){trail}"
         return f"{lead}{core}{trail}"
     marker = _EMPHASIS[tag]
     # Already wrapped in the same marker (e.g. <strong><b>x</b></strong>).

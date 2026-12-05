@@ -165,3 +165,29 @@ async def test_get_recipes_preserves_order() -> None:
             m.get(re.compile(rf".*/gw/recipes/recipes/{RECIPE_ID}\?.*"), payload=FIXTURE)
             recipes = await client.get_recipes(["other", RECIPE_ID])
     assert [r.name for r in recipes] == ["Other", "Hot Honey Baked Salmon"]
+
+
+async def test_get_recipes_cancels_the_rest_when_one_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    import asyncio
+
+    from pyhellofresh import ApiError
+
+    cancelled: list[str] = []
+
+    async def fake_get_recipe(recipe_id: str) -> Recipe:
+        if recipe_id == "bad":
+            await asyncio.sleep(0)
+            raise ApiError(500, "boom")
+        try:
+            await asyncio.sleep(10)
+        except asyncio.CancelledError:
+            cancelled.append(recipe_id)
+            raise
+        raise AssertionError("should have been cancelled")
+
+    async with _client_with_token() as client:
+        monkeypatch.setattr(client, "get_recipe", fake_get_recipe)
+        with pytest.raises(ApiError, match="boom"):
+            await client.get_recipes(["a", "bad", "b"])
+        # Cancelled and finished before the error reached the caller.
+        assert sorted(cancelled) == ["a", "b"]

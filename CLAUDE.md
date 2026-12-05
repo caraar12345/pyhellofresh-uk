@@ -43,6 +43,8 @@ Bump `version` in `pyproject.toml` and push (or merge) to `main`. `publish.yml` 
 
 The release notes come from Claude Haiku 5.5 (`claude -p --model claude-haiku-5-5 --tools ""`, Claude Code pinned in the workflow), given the commits, diffstat and `src/`+`pyproject.toml` diff since the previous `v*` tag. It authenticates with the `CLAUDE_OAUTH_TOKEN` repo secret (a `claude setup-token` token, passed as `CLAUDE_CODE_OAUTH_TOKEN`). If Claude fails, the notes fall back to the commit list and the release still goes out.
 
+After the release it sends a `pyhellofresh-uk-released` repository_dispatch to `caraar12345/home-assistant-hellofresh`, whose `bump-library.yml` pins the new version and releases the integration. That needs the `INTEGRATION_DISPATCH_TOKEN` secret (fine-grained PAT for that repo only, Contents: read and write); without it the step warns and the integration catches up on its daily check.
+
 Keep the workflow file named `publish.yml`: PyPI's trusted publisher is registered against that filename. Publishing and the release live in one workflow because a release created with `GITHUB_TOKEN` doesn't trigger other workflows. PyPI runs before the tag (with `skip-existing`), so a failed release step can simply be rerun.
 
 ## Architecture notes

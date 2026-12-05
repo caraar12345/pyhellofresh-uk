@@ -198,3 +198,18 @@ jobs:
             --target "$GITHUB_SHA" \
             --title "$TAG" \
             --notes-file body.md
+
+      - name: Tell home-assistant-hellofresh about the new version
+        env:
+          # Fine-grained PAT for caraar12345/home-assistant-hellofresh only,
+          # Contents: read and write (needed for repository_dispatch).
+          GH_TOKEN: ${{ secrets.INTEGRATION_DISPATCH_TOKEN }}
+          TAG: ${{ needs.check.outputs.tag }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::warning::INTEGRATION_DISPATCH_TOKEN isn't set; the integration picks up ${TAG} on its daily check instead."
+            exit 0
+          fi
+          gh api repos/caraar12345/home-assistant-hellofresh/dispatches \
+            -f event_type=pyhellofresh-uk-released \
+            -f "client_payload[version]=${TAG#v}"

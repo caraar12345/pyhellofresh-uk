@@ -1,18 +1,69 @@
-name: Publish to PyPI
+# Releases on every push to main that carries a new version in pyproject.toml.
+#
+# If tag v<version> doesn't exist yet: run the tests, build, publish to PyPI,
+# then create the tag and a GitHub release whose notes Claude Haiku 5.5 writes
+# from the commits and diff since the previous tag. Pushes that don't bump the
+# version do nothing past the check job.
+#
+# Keep this file named publish.yml: it is the PyPI trusted publisher.
+# Everything runs in one workflow because a release created with GITHUB_TOKEN
+# does not trigger other workflows.
+name: Release
 
 on:
-  release:
-    types: [published]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
 
 jobs:
+  check:
+    name: Check for a new version
+    runs-on: ubuntu-latest
+    outputs:
+      release: ${{ steps.version.outputs.release }}
+      tag: ${{ steps.version.outputs.tag }}
+      previous_tag: ${{ steps.version.outputs.previous_tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Compare pyproject version with tags
+        id: version
+        run: |
+          version=$(python3 -c "import tomllib; print(tomllib.load(open('pyproject.toml', 'rb'))['project']['version'])")
+          tag="v${version}"
+          previous_tag=$(git describe --tags --abbrev=0 --match 'v*' HEAD 2>/dev/null || true)
+          if git rev-parse -q --verify "refs/tags/${tag}" >/dev/null; then
+            echo "release=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::${tag} already exists; nothing to release."
+          else
+            echo "release=true" >> "$GITHUB_OUTPUT"
+            echo "::notice::Releasing ${tag} (previous: ${previous_tag:-none})."
+          fi
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "previous_tag=${previous_tag}" >> "$GITHUB_OUTPUT"
+
   build:
-    name: Build distribution
+    name: Test and build
+    needs: check
+    if: needs.check.outputs.release == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
       - name: Install uv
         uses: astral-sh/setup-uv@v5
+
+      - name: Run tests
+        run: uv run pytest
 
       - name: Build package
         run: uv build
@@ -22,6 +73,74 @@ jobs:
         with:
           name: dist
           path: dist/
+
+  notes:
+    name: Write release notes
+    needs: check
+    if: needs.check.outputs.release == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install Claude Code
+        run: npm install -g @anthropic-ai/claude-code@2.1.337
+
+      - name: Gather changes since the previous tag
+        env:
+          TAG: ${{ needs.check.outputs.tag }}
+          PREVIOUS_TAG: ${{ needs.check.outputs.previous_tag }}
+        run: |
+          # With no previous tag, compare against the empty tree.
+          base="${PREVIOUS_TAG:-$(git hash-object -t tree /dev/null)}"
+          range="${PREVIOUS_TAG:+${PREVIOUS_TAG}..}HEAD"
+          {
+            echo "Project: pyhellofresh-uk, an async Python library for the HelloFresh UK API."
+            echo "New release: ${TAG}. Previous release: ${PREVIOUS_TAG:-none}."
+            echo
+            echo "## Commits"
+            git log --no-merges --format='- %s%n%w(0,2,2)%b' "$range"
+            echo
+            echo "## Files changed"
+            git diff --stat "$base" HEAD
+            echo
+            echo "## Diff of src/ and pyproject.toml (may be truncated)"
+            git diff "$base" HEAD -- src pyproject.toml | head -c 200000
+          } > "$RUNNER_TEMP/changes.md"
+
+          # Fallback notes if Claude is unavailable.
+          git log --no-merges --format='- %s' "$range" > "$RUNNER_TEMP/fallback.md"
+
+      - name: Ask Claude Haiku 5.5 for release notes
+        env:
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_OAUTH_TOKEN }}
+        working-directory: ${{ runner.temp }}
+        run: |
+          system_prompt='You write GitHub release notes for a Python library. Output only the notes in GitHub-flavoured Markdown, with no preamble and no closing remarks. Start with one or two plain sentences summarising the release, then use short "### Added", "### Changed", "### Fixed" sections (omit empty ones) with one bullet per user-visible change. Describe behaviour as a library user sees it (public methods, models, exceptions, logging), not internal refactors, tests, CI or docs, unless nothing else changed. Call out breaking changes in a "### Breaking changes" section first. Do not invent changes that are not in the input. Do not include a title or version heading.'
+          if claude -p "Write the release notes for this release from the changes above." \
+              --model claude-haiku-5-5 \
+              --tools "" \
+              --no-session-persistence \
+              --output-format text \
+              --system-prompt "$system_prompt" \
+              < changes.md > notes.md && [ -s notes.md ]; then
+            echo "::notice::Release notes written by Claude Haiku 5.5."
+            printf '\n<sub>Release notes written by Claude Haiku 5.5.</sub>\n' >> notes.md
+          else
+            echo "::warning::Claude could not write the release notes; using the commit list instead."
+            { echo "### Changes"; echo; cat fallback.md; } > notes.md
+          fi
+
+      - name: Upload notes
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-notes
+          path: ${{ runner.temp }}/notes.md
 
   publish:
     name: Publish to PyPI
@@ -39,3 +158,58 @@ jobs:
 
       - name: Publish to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          # A rerun after a failed GitHub release step must not fail here.
+          skip-existing: true
+
+  release:
+    name: Tag and create GitHub release
+    needs: [check, notes, publish]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download dist artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
+      - name: Download notes
+        uses: actions/download-artifact@v4
+        with:
+          name: release-notes
+
+      - name: Create tag and release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.check.outputs.tag }}
+          PREVIOUS_TAG: ${{ needs.check.outputs.previous_tag }}
+        run: |
+          {
+            cat notes.md
+            echo
+            if [ -n "$PREVIOUS_TAG" ]; then
+              echo "**Full changelog**: https://github.com/${GH_REPO}/compare/${PREVIOUS_TAG}...${TAG}"
+            fi
+          } > body.md
+          gh release create "$TAG" dist/* \
+            --target "$GITHUB_SHA" \
+            --title "$TAG" \
+            --notes-file body.md
+
+      - name: Tell home-assistant-hellofresh about the new version
+        env:
+          # Fine-grained PAT for caraar12345/home-assistant-hellofresh only,
+          # Contents: read and write (needed for repository_dispatch).
+          GH_TOKEN: ${{ secrets.INTEGRATION_DISPATCH_TOKEN }}
+          TAG: ${{ needs.check.outputs.tag }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::warning::INTEGRATION_DISPATCH_TOKEN isn't set; the integration picks up ${TAG} on its daily check instead."
+            exit 0
+          fi
+          gh api repos/caraar12345/home-assistant-hellofresh/dispatches \
+            -f event_type=pyhellofresh-uk-released \
+            -f "client_payload[version]=${TAG#v}"

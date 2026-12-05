@@ -308,6 +308,15 @@ class HelloFreshClient:
         """Inject a previously obtained token (e.g. from HA config entry)."""
         self._token = token
 
+    @property
+    def token(self) -> AuthToken | None:
+        """The token currently in use, or None before the first login or ``set_token``.
+
+        It changes after a refresh or re-login, so read it after API calls to
+        persist a rotated token. Treat it as read-only; use ``set_token`` to replace it.
+        """
+        return self._token
+
     # ------------------------------------------------------------------
     # Core request helper
     # ------------------------------------------------------------------

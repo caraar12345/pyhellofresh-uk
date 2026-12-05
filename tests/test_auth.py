@@ -93,3 +93,18 @@ async def test_401_falls_back_to_login_when_refresh_fails() -> None:
             )
             await client.get_customer_info()
     assert seen == ["Bearer old-tok", "Bearer login-tok"]
+
+
+async def test_token_property_follows_renewals() -> None:
+    async with HelloFreshClient("user@example.com", "pw") as client:
+        assert client.token is None
+        stored = _token()
+        client.set_token(stored)
+        assert client.token is stored
+        with aioresponses() as m:
+            m.get(INFO, callback=_info_callback([], [401, 200]), repeat=True)
+            m.post(AUTH0_TOKEN, payload={"access_token": "new-tok", "expires_in": 1800})
+            await client.get_customer_info()
+        assert client.token is not None and client.token.access_token == "new-tok"
+        with pytest.raises(AttributeError):
+            client.token = stored  # type: ignore[misc]

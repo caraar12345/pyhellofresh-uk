@@ -67,6 +67,7 @@ A 403 on login or on an API call raises `CloudflareBlockError` whose message car
 - `_ensure_token()` is called before every API request; it refreshes proactively 60 s before expiry.
 - An API 401 (token revoked server-side, or the local clock behind) is retried once: `_renew_rejected_token()` marks a *copy* of the token expired and renews it under `_token_lock` (refresh, else full login), unless a concurrent request already replaced it. A second 401 raises `AuthenticationError`, which the HA integration turns into a re-auth prompt, so don't raise it on the first 401.
 - `set_token(token)` lets callers inject a stored token (used by the HA integration to avoid re-auth on startup).
+- `client.token` (read-only property, `AuthToken | None`) is the token currently in use. It changes after a refresh or re-login, so the HA integration reads it after updates to save rotated tokens back to its config entry. Keep this name: the HA repo depends on it.
 
 ### Key API endpoints
 
